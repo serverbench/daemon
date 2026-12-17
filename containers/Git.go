@@ -3,6 +3,7 @@ package containers
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path"
@@ -96,7 +97,6 @@ func (c *Container) Pull(cli *client.Client, token string, uri string, branch st
 	}
 	gitUrl := "https://x-access-token:" + token + "@" + domain + "/" + uri
 	isUpdated := false
-	dataPath := c.Dir()
 	if c.ExpectingFirstCommit {
 		shouldRestart = true
 	}
@@ -114,10 +114,7 @@ func (c *Container) Pull(cli *client.Client, token string, uri string, branch st
 			return err
 		}
 		log.Info("initializing container")
-		out, err := exec.Command(
-			"git", "-C", dataPath, "clone", "--depth", "1", "-b", branch, gitUrl, ".",
-		).CombinedOutput()
-		log.Info(string(out))
+		_, err = c.git("clone", "--depth", "1", "-b", branch, gitUrl, ".")
 		if err != nil {
 			log.Error("error while initializing: ", err)
 			_ = c.bringTogether(temporaryId)
@@ -134,40 +131,46 @@ func (c *Container) Pull(cli *client.Client, token string, uri string, branch st
 	if err != nil {
 		return err
 	}
+	if !isUpdated {
+		// update remote url (token) before anything else touches the network
+		log.Info("updating remote")
+		_, err = c.git("remote", "set-url", "origin", gitUrl)
+		if err != nil {
+			log.Error("error while updating remote: ", err)
+			return err
+		}
+	}
 	log.Info("resetting repo")
-	err = exec.Command("git", "-C", dataPath, "reset", "--hard").Run()
+	_, err = c.git("reset", "--hard")
 	if err != nil {
 		log.Error("error resetting repo: ", err)
 		return err
 	}
 	log.Info("cleaning up repo")
-	err = exec.Command("git", "-C", dataPath, "clean", "-dff").Run()
+	_, err = c.git("clean", "-dff")
 	if err != nil {
 		log.Error("error cleaning up repo: ", err)
 		return err
 	}
 	if !isUpdated {
-		// update remote url (token)
-		log.Info("updating remote")
-		err = exec.Command("git", "-C", dataPath, "remote", "set-url", "origin", gitUrl).Run()
-		if err != nil {
-			log.Error("error while updating remote")
-			return err
-		}
 		// ensure correct branch
 		log.Info("checking out branch")
-		err = exec.Command("git", "-C", dataPath, "checkout", branch).Run()
+		_, err = c.git("checkout", branch)
 		if err != nil {
 			log.Error("error while checking out branch: ", err)
 			return err
 		}
 		// pull changes
 		log.Info("pulling changes")
-		err = exec.Command("git", "-C", dataPath, "pull", "--progress", "--rebase").Run()
+		_, err = c.git("pull", "--progress", "--rebase")
 		if err != nil {
-			log.Info("error while pulling changes: ", err)
+			log.Error("error while pulling changes: ", err)
 			return err
 		}
+	}
+	err = c.lfsPull()
+	if err != nil {
+		return err
 	}
 	// delete container to re-crease, just in case the .env file changed
 	err = c.deleteContainer(cli)
@@ -192,6 +195,53 @@ func (c *Container) Pull(cli *client.Client, token string, uri string, branch st
 	}
 	log.Info("finished pulling")
 	return err
+}
+
+// git runs a git command inside the container data directory. LFS smudging is
+// skipped so plain git operations never download LFS objects (which could fail
+// with stale credentials); LFS content is fetched explicitly by lfsPull.
+func (c *Container) git(args ...string) (string, error) {
+	return c.runGit(true, args...)
+}
+
+func (c *Container) runGit(skipSmudge bool, args ...string) (string, error) {
+	cmd := exec.Command("git", append([]string{"-C", c.Dir()}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	if skipSmudge {
+		cmd.Env = append(cmd.Env, "GIT_LFS_SKIP_SMUDGE=1")
+	}
+	out, err := cmd.CombinedOutput()
+	output := strings.TrimSpace(string(out))
+	if err != nil {
+		return output, fmt.Errorf("git %s: %w: %s", args[0], err, output)
+	}
+	return output, nil
+}
+
+// lfsPull replaces LFS pointer files in the working tree with their content.
+// It is a no-op for repositories that don't track any file with LFS.
+func (c *Container) lfsPull() error {
+	files, err := c.git("lfs", "ls-files", "-n")
+	if err != nil {
+		log.Error("error while listing lfs files: ", err)
+		return err
+	}
+	if files == "" {
+		return nil
+	}
+	log.Info("pulling lfs objects")
+	// repairs repositories cloned before lfs was available (missing filters/hooks)
+	_, err = c.git("lfs", "install", "--local", "--force")
+	if err != nil {
+		log.Error("error while installing lfs: ", err)
+		return err
+	}
+	_, err = c.runGit(false, "lfs", "pull")
+	if err != nil {
+		log.Error("error while pulling lfs objects: ", err)
+		return err
+	}
+	return nil
 }
 
 func (c *Container) getTemporaryFolder(temporaryId string) string {

@@ -4,7 +4,10 @@ FROM alpine
 ARG TARGETARCH
 
 # Install dependencies
-RUN apk update && apk add --no-cache tini openssh go shadow iproute2 iptables iptables-legacy ip6tables git rsync
+RUN apk update && apk add --no-cache tini openssh go shadow iproute2 iptables iptables-legacy ip6tables git git-lfs rsync
+
+# Enable git-lfs filters globally, without touching any repository
+RUN git lfs install --system --skip-repo
 
 # Configure sshd_config to use keys from /keys
 RUN addgroup -S serverbench && \
